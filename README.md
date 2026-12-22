@@ -29,7 +29,13 @@ próprio em Node sem dependências (`server.mjs`) servindo o build e a API.
 ## O que mudou em relação ao Base44 (e por quê)
 
 - Login com Google e verificação por código de e-mail foram removidos: não
-  existem mais sem o backend do Base44. O cadastro já ativa a conta na hora.
+  existem mais sem o backend do Base44.
+- Cadastro novo (desde 22/12/2026) fica pendente até o administrador master
+  (rlambaia@yahoo.com / rlambaia2023@gmail.com) aprovar na aba Aprovações:
+  ao concluir o cadastro, a pessoa volta para a tela de login com o aviso de
+  aguardando aprovação, e tentar entrar antes da aprovação mostra o mesmo
+  aviso. Contas criadas antes desta regra continuam ativas, sem trava.
+  Teste do fluxo: `npm test` (banco temporário, nenhuma conta real).
 - Redefinição de senha por e-mail ainda não está ativa (não há envio de
   e-mail configurado). A página "Esqueceu a senha?" diz isso abertamente,
   em vez de fingir que um link foi enviado.

@@ -24,7 +24,13 @@ export default function Register() {
     }
     setLoading(true);
     try {
-      await base44.auth.register({ email, password });
+      const data = await base44.auth.register({ email, password });
+      if (data?.pendente) {
+        // Volta na hora para o login, com o aviso de aguardando aprovação.
+        const destino = safeReturnTo();
+        window.location.href = "/login?cadastro=pendente" + (destino !== "/" ? "&returnTo=" + encodeURIComponent(destino) : "");
+        return;
+      }
       window.location.href = safeReturnTo();
     } catch (err) {
       setError(err.message || "Falha ao criar a conta");
@@ -51,7 +57,7 @@ export default function Register() {
       }
     >
       <p className="text-sm text-muted-foreground mb-6 text-center">
-        Sem código por e-mail: a conta já fica ativa na hora. A senha precisa ter pelo menos 6 caracteres.
+        Sem código por e-mail. Depois de criar a conta, ela fica aguardando a aprovação do administrador master; você volta para a tela de login e entra assim que for aprovada. A senha precisa ter pelo menos 6 caracteres.
       </p>
       {error && (
         <div className="mb-4 p-3 rounded-lg bg-destructive/10 text-destructive text-sm">

@@ -118,11 +118,32 @@ function readRaw(req, maxBytes = 12_000_000) {
 function hashPassword(password, salt) {
   return crypto.scryptSync(password, salt, 64).toString('hex')
 }
+// Administrador master: aprova (ou recusa) os cadastros novos. São as
+// mesmas contas admin que a interface já reconhecia.
+const ADMIN_EMAILS = ['rlambaia@yahoo.com', 'rlambaia2023@gmail.com']
+function ehAdmin(email) {
+  return ADMIN_EMAILS.includes(String(email || '').toLowerCase())
+}
+// Cadastro novo nasce 'pendente' e só entra depois da aprovação do
+// master. Conta antiga, criada antes desta regra, não tem status no
+// banco e continua ativa: ninguém que já entrava fica travado.
+function statusUsuario(email) {
+  if (ehAdmin(email)) return 'aprovado'
+  const user = db.users[email]
+  if (!user) return null
+  return user.status || 'aprovado'
+}
+function usuarioAprovado(email) {
+  return Boolean(email) && statusUsuario(email) === 'aprovado'
+}
 function authEmail(req) {
   const h = req.headers.authorization || ''
   const token = h.startsWith('Bearer ') ? h.slice(7) : null
   if (!token) return null
-  return db.tokens[token] || null
+  const email = db.tokens[token] || null
+  // Token de conta pendente/recusada não vale para nada, nem para os
+  // dados clínicos, que seguem só para profissional logada e aprovada.
+  return usuarioAprovado(email) ? email : null
 }
 function sortList(list, sort) {
   const arr = [...list]
@@ -441,10 +462,22 @@ async function handleApi(req, res, url) {
       if (pathname === '/api/auth/register') {
         if (db.users[email]) return json(res, 409, { error: 'Já existe uma conta com este e-mail. Entre com ela.' })
         const salt = crypto.randomBytes(16).toString('hex')
-        db.users[email] = { salt, hash: hashPassword(password, salt), created_date: new Date().toISOString() }
+        // Decisão de 22/12/2026: cadastro novo fica pendente até o
+        // administrador master aprovar. Sem token: a pessoa volta para
+        // a tela de login com o aviso de aguardando aprovação. A conta
+        // do próprio master nasce aprovada, senão ninguém aprova.
+        const status = ehAdmin(email) ? 'aprovado' : 'pendente'
+        db.users[email] = { salt, hash: hashPassword(password, salt), created_date: new Date().toISOString(), status }
+        saveDb(db)
+        if (status === 'pendente') {
+          return json(res, 201, { ok: true, email, pendente: true, mensagem: 'Cadastro recebido. Sua conta está aguardando a aprovação do administrador master. Você poderá entrar assim que ela for aprovada.' })
+        }
       } else {
         const user = db.users[email]
         if (!user || user.hash !== hashPassword(password, user.salt)) return json(res, 401, { error: 'E-mail ou senha inválidos' })
+        const status = statusUsuario(email)
+        if (status === 'pendente') return json(res, 403, { error: 'Sua conta ainda está aguardando a aprovação do administrador master. Tente entrar de novo depois da aprovação.', pendente: true })
+        if (status !== 'aprovado') return json(res, 403, { error: 'Esta conta não foi aprovada pelo administrador master. Se isso foi um engano, fale com o administrador.' })
       }
       const token = crypto.randomBytes(32).toString('hex')
       db.tokens[token] = email
@@ -454,7 +487,36 @@ async function handleApi(req, res, url) {
     if (req.method === 'GET' && pathname === '/api/auth/me') {
       const email = authEmail(req)
       if (!email || !db.users[email]) return json(res, 401, { error: 'Não autenticado' })
-      return json(res, 200, { email, full_name: email.split('@')[0] })
+      return json(res, 200, { email, full_name: email.split('@')[0], admin: ehAdmin(email), status: statusUsuario(email) })
+    }
+    // Aprovação de cadastros: só o administrador master lista, aprova
+    // ou recusa. A lista nunca leva senha, hash ou token.
+    if (pathname === '/api/admin/usuarios' || pathname === '/api/admin/usuarios/aprovar' || pathname === '/api/admin/usuarios/recusar') {
+      const emailAdmin = authEmail(req)
+      if (!ehAdmin(emailAdmin)) return json(res, 403, { error: 'Só o administrador master pode aprovar cadastros.' })
+      if (req.method === 'GET' && pathname === '/api/admin/usuarios') {
+        const usuarios = Object.entries(db.users)
+          .map(([email, u]) => ({ email, status: statusUsuario(email), admin: ehAdmin(email), created_date: u.created_date || null }))
+          .sort((a, b) => String(b.created_date || '').localeCompare(String(a.created_date || '')))
+        return json(res, 200, { usuarios })
+      }
+      if (req.method === 'POST') {
+        const body = await readBody(req)
+        const alvo = String(body.email || '').trim().toLowerCase()
+        if (!db.users[alvo]) return json(res, 404, { error: 'Conta não encontrada.' })
+        if (ehAdmin(alvo)) return json(res, 400, { error: 'A conta do administrador master já está aprovada.' })
+        const novoStatus = pathname.endsWith('/aprovar') ? 'aprovado' : 'recusado'
+        db.users[alvo].status = novoStatus
+        db.users[alvo].status_date = new Date().toISOString()
+        if (novoStatus === 'recusado') {
+          for (const [token, dono] of Object.entries(db.tokens)) {
+            if (dono === alvo) delete db.tokens[token]
+          }
+        }
+        saveDb(db)
+        return json(res, 200, { ok: true, email: alvo, status: novoStatus })
+      }
+      return json(res, 405, { error: 'Método não permitido' })
     }
     if (req.method === 'POST' && pathname === '/api/auth/logout') {
       const h = req.headers.authorization || ''

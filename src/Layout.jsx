@@ -14,7 +14,8 @@ import {
   LogOut,
   User,
   Calculator,
-  Megaphone
+  Megaphone,
+  UserCheck
 } from "lucide-react";
 import {
   Sidebar,
@@ -74,6 +75,12 @@ const navigationItems = [
     title: "Histórico",
     url: createPageUrl("History"),
     icon: History,
+  },
+  {
+    title: "Aprovações",
+    url: createPageUrl("Aprovacoes"),
+    icon: UserCheck,
+    adminOnly: true,
   },
   {
     title: "Créditos",
@@ -164,7 +171,7 @@ export default function Layout({ children, currentPageName }) {
             <SidebarGroup>
               <SidebarGroupContent>
                 <SidebarMenu>
-                  {navigationItems.map((item) => (
+                  {navigationItems.filter((item) => !item.adminOnly || user?.admin || user?.email === "rlambaia@yahoo.com" || user?.email === "rlambaia2023@gmail.com").map((item) => (
                     <SidebarMenuItem key={item.title}>
                       <SidebarMenuButton 
                         asChild 

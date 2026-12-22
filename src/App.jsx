@@ -14,6 +14,7 @@ import History from './pages/History';
 import Credits from './pages/Credits';
 import Calculator from './pages/Calculator';
 import Publicidade from './pages/Publicidade';
+import Aprovacoes from './pages/Aprovacoes';
 import Login from './pages/Login';
 import Register from './pages/Register';
 import ForgotPassword from './pages/ForgotPassword';
@@ -54,6 +55,7 @@ const AuthenticatedApp = () => {
       <Route path="/Credits" element={withLayout(<Credits />)} />
       <Route path="/Calculator" element={withLayout(<Calculator />)} />
       <Route path="/Publicidade" element={withLayout(<Publicidade />)} />
+      <Route path="/Aprovacoes" element={withLayout(<Aprovacoes />)} />
       <Route path="*" element={<PageNotFound />} />
     </Routes>
   );

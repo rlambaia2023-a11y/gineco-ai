@@ -62,7 +62,8 @@ export const base44 = {
     },
     register: async ({ email, password }) => {
       const data = await api('/api/auth/register', { method: 'POST', body: JSON.stringify({ email, password }) })
-      setTokenValue(data.token)
+      // Cadastro pendente volta sem token, aguardando o master aprovar.
+      if (data.token) setTokenValue(data.token)
       return data
     },
     setToken: (token) => setTokenValue(token),
@@ -82,6 +83,11 @@ export const base44 = {
     resendOtp: async () => { throw new Error('Verificação por código não existe mais na versão própria.') },
     resetPasswordRequest: async (email) => api('/api/auth/reset-request', { method: 'POST', body: JSON.stringify({ email }) }),
     resetPassword: async ({ resetToken, newPassword }) => api('/api/auth/reset', { method: 'POST', body: JSON.stringify({ resetToken, newPassword }) }),
+  },
+  admin: {
+    listarUsuarios: async () => api('/api/admin/usuarios'),
+    aprovarUsuario: async (email) => api('/api/admin/usuarios/aprovar', { method: 'POST', body: JSON.stringify({ email }) }),
+    recusarUsuario: async (email) => api('/api/admin/usuarios/recusar', { method: 'POST', body: JSON.stringify({ email }) }),
   },
   entities: {
     Protocol: entity('Protocol'),

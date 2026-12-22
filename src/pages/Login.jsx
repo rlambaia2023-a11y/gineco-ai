@@ -14,6 +14,7 @@ export default function Login() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const returnTo = safeReturnTo();
+  const cadastroPendente = new URLSearchParams(window.location.search).get("cadastro") === "pendente";
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -49,6 +50,11 @@ export default function Login() {
       <p className="text-sm text-muted-foreground mb-6 text-center">
         Nesta versão própria o login é só com e-mail e senha. O login com Google do Base44 não existe mais aqui.
       </p>
+      {cadastroPendente && !error && (
+        <div className="mb-4 p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-sm">
+          Cadastro recebido. Sua conta está aguardando a aprovação do administrador master. Você poderá entrar assim que ela for aprovada.
+        </div>
+      )}
       {error && (
         <div className="mb-4 p-3 rounded-lg bg-destructive/10 text-destructive text-sm">
           {error}
