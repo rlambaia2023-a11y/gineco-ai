@@ -36,6 +36,17 @@ próprio em Node sem dependências (`server.mjs`) servindo o build e a API.
   aguardando aprovação, e tentar entrar antes da aprovação mostra o mesmo
   aviso. Contas criadas antes desta regra continuam ativas, sem trava.
   Teste do fluxo: `npm test` (banco temporário, nenhuma conta real).
+- API fechada (desde 22/12/2026): a trava não é só na tela. IA (texto e
+  imagem), protocolos, histórico, upload, arquivos em `/uploads/` e as
+  entidades exigem login de conta aprovada no servidor; visitante e
+  cadastro pendente ou recusado recebem 401 antes de qualquer chamada ao
+  Gemini, sem gastar cota e sem ler nem apagar dados de outras pessoas.
+  Excluir um registro é do administrador master ou de quem o criou.
+  Como imagem e PDF são abertos por `<img>`/link, que não mandam o token
+  no cabeçalho, o login também grava o token num cookie HttpOnly usado só
+  para abrir arquivos; sessões antigas ganham esse cookie ao conferir o
+  login, sem precisar sair e entrar de novo. Teste: `npm test` (modelo de
+  IA simulado local, contando as chamadas, sem gastar cota).
 - Redefinição de senha por e-mail ainda não está ativa (não há envio de
   e-mail configurado). A página "Esqueceu a senha?" diz isso abertamente,
   em vez de fingir que um link foi enviado.

@@ -17,7 +17,13 @@ servidor devolve resposta honesta sem inventar conduta clínica (ver
 Login local: e-mail + senha (scrypt). Sem login Google, sem OTP por e-mail.
 Cadastro novo nasce pendente e só entra após aprovação do administrador
 master na aba Aprovações (decisão de 22/12/2026); conta antiga sem status
-continua ativa. Teste: `npm test`.
+continua ativa. API fechada (22/12/2026): IA, protocolos, histórico,
+upload, arquivos (`/uploads/`) e entidades exigem login aprovado no
+servidor — visitante e pendente recebem 401 antes de qualquer chamada
+ao Gemini, sem gastar cota. Arquivo abre pelo Bearer ou pelo cookie
+HttpOnly gravado no login (imagem/PDF não mandam cabeçalho); excluir
+registro é do master ou de quem criou. Teste: `npm test` (banco
+temporário e modelo de IA simulado, sem gastar cota).
 Redefinição de senha por e-mail ainda não existe; a página de esqueci a
 senha diz isso abertamente. Contas admin na interface: rlambaia@yahoo.com
 e rlambaia2023@gmail.com.

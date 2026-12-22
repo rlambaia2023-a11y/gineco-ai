@@ -31,9 +31,10 @@ const AuthenticatedApp = () => {
     );
   }
 
-  // O app é público para leitura; o login só é exigido para publicar e
-  // para as funções de administrador. Por isso o Layout (que era aplicado
-  // automaticamente pelo Base44) agora envolve as páginas aqui.
+  // As telas abrem sem login, mas a API é fechada no servidor (22/12/2026):
+  // IA, protocolos, histórico, upload, arquivos e entidades só respondem
+  // para conta aprovada pelo master. O Layout (que era aplicado
+  // automaticamente pelo Base44) envolve as páginas aqui.
   const withLayout = (page) => <Layout>{page}</Layout>;
 
   return (

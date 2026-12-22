@@ -6,6 +6,11 @@
 //      montado em /app/data na Railway, os dados sobrevivem a redeploys.
 //      Sem volume, os dados são efêmeros.
 //    - Senhas: scrypt com salt, nunca em texto claro. Tokens aleatórios.
+//    - API fechada (22/12/2026): IA, protocolos, histórico, upload,
+//      arquivos (/uploads/) e entidades exigem login de conta aprovada
+//      pelo master. Visitante e cadastro pendente não leem, não escrevem
+//      e não gastam cota do Gemini; dados clínicos seguem só para
+//      profissional logada e aprovada.
 //    - IA: só Gemini, sem OpenAI. Se GEMINI_API_KEY estiver configurada,
 //      chama o Gemini pela API nativa generateContent
 //      (https://generativelanguage.googleapis.com/v1beta/models/...:generateContent),
@@ -40,6 +45,9 @@ const GEMINI_LITE = 'gemini-3.5-flash-lite'
 const GEMINI_MODELS = [...new Set([GEMINI_LITE, GEMINI_MODEL, 'gemini-3.8-flash', 'gemini-3.7-flash'])]
 const GEMINI_EFFECTIVE_MODEL = GEMINI_MODELS[0]
 const GEMINI_BASE = (process.env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai/').replace(/\/$/, '')
+// Base da API nativa. A variável existe para o teste automatizado apontar
+// para um modelo simulado local, sem gastar cota nem crédito de IA.
+const GEMINI_NATIVE_BASE = (process.env.GEMINI_NATIVE_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '')
 const GEMINI_IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-2.5-flash-image'
 
 const TYPES = {
@@ -81,8 +89,8 @@ function saveDb(db) {
 }
 let db = loadDb()
 
-function json(res, status, obj) {
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
+function json(res, status, obj, headers = {}) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', ...headers })
   res.end(JSON.stringify(obj))
 }
 function readBody(req, maxBytes = 2_000_000) {
@@ -136,14 +144,54 @@ function statusUsuario(email) {
 function usuarioAprovado(email) {
   return Boolean(email) && statusUsuario(email) === 'aprovado'
 }
-function authEmail(req) {
+function tokenDoCabecalho(req) {
   const h = req.headers.authorization || ''
-  const token = h.startsWith('Bearer ') ? h.slice(7) : null
+  return h.startsWith('Bearer ') ? h.slice(7) : null
+}
+function emailDoToken(token) {
   if (!token) return null
   const email = db.tokens[token] || null
   // Token de conta pendente/recusada não vale para nada, nem para os
   // dados clínicos, que seguem só para profissional logada e aprovada.
   return usuarioAprovado(email) ? email : null
+}
+function authEmail(req) {
+  return emailDoToken(tokenDoCabecalho(req))
+}
+// Arquivos em /uploads/ são abertos por <img>, link e window.open, que
+// não mandam o cabeçalho Authorization. Por isso o login também grava o
+// mesmo token num cookie HttpOnly, e SÓ a leitura de arquivo aceita esse
+// cookie; a API continua exigindo o Bearer de sempre. Sem cookie válido
+// de conta aprovada, arquivo nenhum abre para visitante ou pendente.
+const COOKIE_TOKEN = 'ginecoai_token'
+function authEmailArquivo(req) {
+  const porCabecalho = authEmail(req)
+  if (porCabecalho) return porCabecalho
+  const cookies = String(req.headers.cookie || '')
+  const achado = cookies.split(';').map((c) => c.trim()).find((c) => c.startsWith(`${COOKIE_TOKEN}=`))
+  if (!achado) return null
+  let token = achado.slice(COOKIE_TOKEN.length + 1)
+  try { token = decodeURIComponent(token) } catch { /* usa como veio */ }
+  return emailDoToken(token)
+}
+function cookieSessao(req, token) {
+  const seguro = req.headers['x-forwarded-proto'] === 'https' || req.socket?.encrypted
+  const base = `${COOKIE_TOKEN}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/`
+  return token
+    ? `${base}; Max-Age=${30 * 24 * 60 * 60}${seguro ? '; Secure' : ''}`
+    : `${base}; Max-Age=0${seguro ? '; Secure' : ''}`
+}
+// Trava da API fechada (22/12/2026): IA, protocolos, histórico, upload,
+// arquivos e entidades só para profissional logada e aprovada pelo
+// master. Visitante e conta pendente/recusada recebem 401 antes de
+// qualquer leitura, escrita ou chamada ao Gemini — sem gastar cota.
+function exigirAprovado(req, res) {
+  const email = authEmail(req)
+  if (!email || !db.users[email]) {
+    json(res, 401, { error: 'Entre com uma conta aprovada para usar esta função.' })
+    return null
+  }
+  return email
 }
 function sortList(list, sort) {
   const arr = [...list]
@@ -179,6 +227,9 @@ function entityPayload(name, body, createdBy) {
 function entityUpdate(item, name, body) {
   item.updated_date = new Date().toISOString()
   for (const key of Object.keys(body)) {
+    // Identidade e dono não mudam por atualização: ninguém transfere
+    // nem disfarça um registro alheio mexendo nesses campos.
+    if (key === 'id' || key === 'created_by' || key === 'created_date') continue
     if (key === 'tags' || key === 'sources') item[key] = cleanTags(body[key])
     else if (typeof body[key] === 'string') item[key] = cleanStr(body[key], key === 'full_content' || key === 'result' ? 100000 : 20000)
   }
@@ -385,7 +436,7 @@ async function callGemini(prompt, schema, withWeb = false) {
     const timer = setTimeout(() => controller.abort(), 30000)
     let res
     try {
-      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+      res = await fetch(`${GEMINI_NATIVE_BASE}/models/${model}:generateContent`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
         body: JSON.stringify({
@@ -430,7 +481,7 @@ async function callGemini(prompt, schema, withWeb = false) {
 async function generateGeminiImage(prompt) {
   // Imagem pela API nativa do Gemini (a base compatível com OpenAI não
   // gera imagem). Se falhar, quem chama decide o fallback.
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_IMAGE_MODEL}:generateContent`, {
+  const res = await fetch(`${GEMINI_NATIVE_BASE}/models/${GEMINI_IMAGE_MODEL}:generateContent`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
     body: JSON.stringify({
@@ -482,12 +533,15 @@ async function handleApi(req, res, url) {
       const token = crypto.randomBytes(32).toString('hex')
       db.tokens[token] = email
       saveDb(db)
-      return json(res, 200, { token, email })
+      return json(res, 200, { token, email }, { 'set-cookie': cookieSessao(req, token) })
     }
     if (req.method === 'GET' && pathname === '/api/auth/me') {
       const email = authEmail(req)
       if (!email || !db.users[email]) return json(res, 401, { error: 'Não autenticado' })
-      return json(res, 200, { email, full_name: email.split('@')[0], admin: ehAdmin(email), status: statusUsuario(email) })
+      // Sessão antiga, de antes do cookie de arquivos, ganha o cookie
+      // aqui: ninguém aprovado precisa sair e entrar de novo para abrir
+      // imagem ou PDF de /uploads/.
+      return json(res, 200, { email, full_name: email.split('@')[0], admin: ehAdmin(email), status: statusUsuario(email) }, { 'set-cookie': cookieSessao(req, tokenDoCabecalho(req)) })
     }
     // Aprovação de cadastros: só o administrador master lista, aprova
     // ou recusa. A lista nunca leva senha, hash ou token.
@@ -521,7 +575,7 @@ async function handleApi(req, res, url) {
     if (req.method === 'POST' && pathname === '/api/auth/logout') {
       const h = req.headers.authorization || ''
       if (h.startsWith('Bearer ')) { delete db.tokens[h.slice(7)]; saveDb(db) }
-      return json(res, 200, { ok: true })
+      return json(res, 200, { ok: true }, { 'set-cookie': cookieSessao(req, '') })
     }
     if (req.method === 'POST' && pathname === '/api/auth/reset-request') {
       await readBody(req).catch(() => ({}))
@@ -592,9 +646,13 @@ async function handleApi(req, res, url) {
       return json(res, 405, { error: 'Método não permitido' })
     }
 
-    // Entidades
+    // Entidades (Protocol, Advertisement, SearchHistory): leitura e
+    // escrita só com login aprovado. Antes estavam abertas sem login e
+    // contornavam a aprovação do master, inclusive para apagar dados.
     const entityMatch = pathname.match(/^\/api\/entities\/([A-Za-z]+)(?:\/([^/]+))?$/)
     if (entityMatch) {
+      const email = exigirAprovado(req, res)
+      if (!email) return
       const name = entityMatch[1]
       const id = entityMatch[2]
       const key = COLLECTIONS[name]
@@ -616,12 +674,11 @@ async function handleApi(req, res, url) {
         if (name === 'Advertisement' && (!body.title || !body.description || !body.clinic_name)) return json(res, 400, { error: 'Título, descrição e clínica são obrigatórios' })
         if (name === 'SearchHistory' && (!body.query || !body.result)) return json(res, 400, { error: 'Pergunta e resultado são obrigatórios' })
         if (name === 'Advertisement') {
-          const email = authEmail(req)
           const today = new Date().toISOString().slice(0, 10)
           const todayCount = db.advertisements.filter((a) => a.created_by === email && String(a.created_date).slice(0, 10) === today).length
-          if (email && todayCount >= 3) return json(res, 429, { error: 'Você já publicou 3 propagandas hoje. Aguarde até amanhã.' })
+          if (todayCount >= 3) return json(res, 429, { error: 'Você já publicou 3 propagandas hoje. Aguarde até amanhã.' })
         }
-        const item = entityPayload(name, body, authEmail(req))
+        const item = entityPayload(name, body, email)
         db[key].unshift(item)
         saveDb(db)
         return json(res, 201, item)
@@ -629,23 +686,36 @@ async function handleApi(req, res, url) {
       if (req.method === 'PUT' && id) {
         const item = db[key].find((x) => x.id === id)
         if (!item) return json(res, 404, { error: 'Não encontrado' })
+        // Protocolo segue atualizável por qualquer profissional aprovada
+        // (é o fluxo de atualização automática da tela de Protocolos).
+        // Propaganda e histórico são de quem criou: outra conta aprovada
+        // não edita o registro alheio; o master pode.
+        if (name !== 'Protocol' && !ehAdmin(email) && item.created_by !== email) {
+          return json(res, 403, { error: 'Só quem criou este registro, ou o administrador master, pode alterá-lo.' })
+        }
         const body = await readBody(req)
         entityUpdate(item, name, body)
         saveDb(db)
         return json(res, 200, item)
       }
       if (req.method === 'DELETE' && id) {
-        const before = db[key].length
+        const item = db[key].find((x) => x.id === id)
+        if (!item) return json(res, 404, { error: 'Não encontrado' })
+        // Excluir é do master (como a tela já mostrava) ou de quem criou.
+        if (!ehAdmin(email) && item.created_by !== email) {
+          return json(res, 403, { error: 'Só quem criou este registro, ou o administrador master, pode excluí-lo.' })
+        }
         db[key] = db[key].filter((x) => x.id !== id)
-        if (db[key].length === before) return json(res, 404, { error: 'Não encontrado' })
         saveDb(db)
         return json(res, 200, { ok: true })
       }
       return json(res, 405, { error: 'Método não permitido' })
     }
 
-    // IA
+    // IA: a trava vem antes de ler o corpo e de qualquer chamada ao
+    // Gemini, para visitante e pendente não gastarem cota nenhuma.
     if (req.method === 'POST' && pathname === '/api/ai/invoke') {
+      if (!exigirAprovado(req, res)) return
       const body = await readBody(req)
       const prompt = String(body.prompt || '')
       if (!prompt) return json(res, 400, { error: 'Prompt vazio' })
@@ -676,6 +746,7 @@ async function handleApi(req, res, url) {
       return json(res, 200, { result, ia_configurada: Boolean(GEMINI_KEY), provedor: GEMINI_KEY ? 'gemini' : 'nenhum', modelo: GEMINI_EFFECTIVE_MODEL, modelo_configurado: GEMINI_MODEL })
     }
     if (req.method === 'POST' && pathname === '/api/ai/image') {
+      if (!exigirAprovado(req, res)) return
       const body = await readBody(req)
       if (GEMINI_KEY) {
         try {
@@ -689,6 +760,7 @@ async function handleApi(req, res, url) {
       return json(res, 200, { url: '/api/placeholder.svg' })
     }
     if (req.method === 'POST' && pathname === '/api/upload') {
+      if (!exigirAprovado(req, res)) return
       const contentType = req.headers['content-type'] || ''
       const boundaryMatch = contentType.match(/boundary=(.+)$/)
       if (!boundaryMatch) return json(res, 400, { error: 'Envie o arquivo como multipart/form-data' })
@@ -734,6 +806,16 @@ const server = http.createServer(async (req, res) => {
     return
   }
   if (url.pathname.startsWith('/uploads/')) {
+    // Arquivo enviado (imagem/PDF de protocolo e propaganda) também é
+    // dado do sistema: só abre para conta aprovada, pelo Bearer ou pelo
+    // cookie HttpOnly do login. A trava vem antes de conferir se o
+    // arquivo existe, para não revelar nada a visitante ou pendente.
+    const emailArquivo = authEmailArquivo(req)
+    if (!emailArquivo || !db.users[emailArquivo]) {
+      res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ error: 'Entre com uma conta aprovada para abrir este arquivo.' }))
+      return
+    }
     const name = path.basename(decodeURIComponent(url.pathname))
     const filePath = path.join(UPLOAD_DIR, name)
     if (!fs.existsSync(filePath)) { res.writeHead(404); res.end('Não encontrado'); return }

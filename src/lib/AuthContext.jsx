@@ -42,8 +42,9 @@ export const AuthProvider = ({ children }) => {
       setUser(currentUser);
       setIsAuthenticated(true);
     } catch (error) {
-      // Token inválido ou expirado: limpa e segue como visitante, sem
-      // bloquear a navegação pública (o app original também era público).
+      // Token inválido ou de conta não aprovada: limpa e segue como
+      // visitante. A API fechada no servidor não entrega IA, protocolos,
+      // histórico, upload nem arquivos sem login aprovado.
       console.error('User auth check failed:', error);
       try { localStorage.removeItem('ginecoai_token') } catch { /* ignora */ }
       setUser(null);
