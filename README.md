@@ -36,6 +36,14 @@ próprio em Node sem dependências (`server.mjs`) servindo o build e a API.
   aguardando aprovação, e tentar entrar antes da aprovação mostra o mesmo
   aviso. Contas criadas antes desta regra continuam ativas, sem trava.
   Teste do fluxo: `npm test` (banco temporário, nenhuma conta real).
+- Auditoria e Uso (desde 26/12/2026, só administrador master, aba
+  "Auditoria e Uso"): registro de acesso e uso só com metadado — quem
+  entrou/saiu, falhas de login (sem a senha), cadastros e quem
+  aprovou/recusou, casos abertos/criados/editados/excluídos só pelo ID
+  interno, consultas à IA só com tema genérico e documentos PDF
+  baixados. Nome de paciente, texto de caso, diagnóstico e resposta da
+  IA nunca entram no registro. Sem exclusão automática: o prazo de
+  retenção da auditoria clínica ainda será definido.
 - API fechada (desde 22/12/2026): a trava não é só na tela. IA (texto e
   imagem), protocolos, histórico, upload, arquivos em `/uploads/` e as
   entidades exigem login de conta aprovada no servidor; visitante e

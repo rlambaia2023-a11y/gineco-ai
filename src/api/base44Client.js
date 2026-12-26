@@ -88,6 +88,8 @@ export const base44 = {
     listarUsuarios: async () => api('/api/admin/usuarios'),
     aprovarUsuario: async (email) => api('/api/admin/usuarios/aprovar', { method: 'POST', body: JSON.stringify({ email }) }),
     recusarUsuario: async (email) => api('/api/admin/usuarios/recusar', { method: 'POST', body: JSON.stringify({ email }) }),
+    // Auditoria e Uso: só o master; o servidor barra quem não é.
+    auditoria: async (dias) => api(`/api/admin/auditoria?dias=${dias || 1}`),
   },
   entities: {
     Protocol: entity('Protocol'),

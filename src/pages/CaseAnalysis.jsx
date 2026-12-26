@@ -67,6 +67,11 @@ export default function CaseAnalysis() {
     } finally { setAnalisando(false); }
   };
 
+  const handleAbrir = async (c) => {
+    try { setAtual(await base44.cases.get(c.id)); }
+    catch { setAtual(c); }
+  };
+
   const handleFavorito = async (id) => {
     try {
       const item = await base44.cases.toggleFavorite(id);
@@ -272,7 +277,7 @@ export default function CaseAnalysis() {
             <ul className="space-y-3">
               {casos.map((c) => (
                 <li key={c.id} className="border border-gray-100 rounded-xl p-4 flex items-start justify-between gap-3">
-                  <button className="text-left flex-1" onClick={() => setAtual(c)}>
+                  <button className="text-left flex-1" onClick={() => handleAbrir(c)}>
                     <span className="font-medium text-gray-800 block">{String(c.caso || "").slice(0, 90)}{String(c.caso || "").length > 90 ? "..." : ""}</span>
                     <span className="text-xs text-gray-500">{new Date(c.created_date).toLocaleString("pt-BR")}{c.cache ? " · reaproveitado" : ""} · {c.analise?.hipoteses?.length || 0} hipóteses</span>
                   </button>

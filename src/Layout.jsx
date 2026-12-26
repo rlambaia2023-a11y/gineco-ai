@@ -15,7 +15,8 @@ import {
   User,
   Calculator,
   Megaphone,
-  UserCheck
+  UserCheck,
+  ShieldCheck
 } from "lucide-react";
 import {
   Sidebar,
@@ -80,6 +81,12 @@ const navigationItems = [
     title: "Aprovações",
     url: createPageUrl("Aprovacoes"),
     icon: UserCheck,
+    adminOnly: true,
+  },
+  {
+    title: "Auditoria e Uso",
+    url: createPageUrl("Auditoria"),
+    icon: ShieldCheck,
     adminOnly: true,
   },
   {

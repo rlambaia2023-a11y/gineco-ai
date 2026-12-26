@@ -24,6 +24,19 @@ ao Gemini, sem gastar cota. Arquivo abre pelo Bearer ou pelo cookie
 HttpOnly gravado no login (imagem/PDF não mandam cabeçalho); excluir
 registro é do master ou de quem criou. Teste: `npm test` (banco
 temporário e modelo de IA simulado, sem gastar cota).
+Auditoria clínica de acesso e uso (26/12/2026): eventos só de metadado
+em `db.eventos_auditoria` (login/logout/falha sem a senha, cadastro
+criado/aprovado/recusado com quem fez, caso aberto/criado/editado/
+excluído só pelo ID interno, consulta à IA só com tema genérico,
+documento PDF baixado só com tipo e nome interno), gravados no
+servidor com ator resolvido pelo token, detalhe com lista branca,
+IP só como hash e falha de gravação sem quebrar login/caso/IA.
+Leitura só do master em `GET /api/admin/auditoria` e na tela
+"Auditoria e Uso" (`/Auditoria`, menu só do master). Nunca nome/CPF/
+telefone/e-mail de paciente, diagnóstico, texto do caso, resposta da
+IA, foto, senha ou token no registro. Sem exclusão automática:
+auditoria clínica fica guardada e o prazo de retenção é decisão
+pendente de Harrison (não aplicar limpeza de 180 dias).
 Redefinição de senha por e-mail ainda não existe; a página de esqueci a
 senha diz isso abertamente. Contas admin na interface: rlambaia@yahoo.com
 e rlambaia2023@gmail.com.

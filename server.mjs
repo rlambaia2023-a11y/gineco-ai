@@ -22,6 +22,16 @@
 //      médica): validação de escopo por palavras-chave, aviso de IA não
 //      configurada com as fontes oficiais, e imagem genérica local.
 //      Nunca inventar diretriz, artigo ou conduta clínica.
+//    - Auditoria clínica de acesso e uso (26/12/2026): só metadado
+//      (quem, quando, qual registro pelo ID interno) em
+//      db.eventos_auditoria, gravado no servidor com o ator resolvido
+//      pelo token. Nunca nome/CPF/telefone/e-mail de paciente,
+//      diagnóstico, texto do caso, resposta da IA, foto, senha ou
+//      token; detalhe só com lista branca de chaves e valores de
+//      enumeração. Leitura só do master em GET /api/admin/auditoria.
+//      Falha ao gravar nunca quebra login, caso ou IA. Sem exclusão
+//      automática: auditoria clínica fica guardada e o prazo de
+//      retenção é decisão pendente de Harrison.
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -76,9 +86,12 @@ function loadDb() {
     db.advertisements ||= []
     db.history ||= []
     db.cases ||= []
+    // Autocurativa: banco antigo sem a lista, ou com valor parcial/
+    // estragado, ganha a lista vazia sem tocar em nenhum outro dado.
+    if (!Array.isArray(db.eventos_auditoria)) db.eventos_auditoria = []
     return db
   } catch {
-    return { users: {}, tokens: {}, protocols: [], advertisements: [], history: [], cases: [] }
+    return { users: {}, tokens: {}, protocols: [], advertisements: [], history: [], cases: [], eventos_auditoria: [] }
   }
 }
 function saveDb(db) {
@@ -193,6 +206,182 @@ function exigirAprovado(req, res) {
   }
   return email
 }
+// ---------- Auditoria clínica de acesso e uso (26/12/2026) ----------
+// Só metadado: quem, quando, qual registro (ID interno). O ator vem do
+// token resolvido no servidor, nunca de papel declarado pela tela.
+// Paciente/visitante não gera evento de uso (neste sistema nem existe
+// conta de paciente); login_falha é o único evento sem login, com teto
+// por e-mail contra enxurrada forjada, e nunca guarda a senha tentada.
+const AUDITORIA_TIPOS = new Set([
+  'login_sucesso', 'login_falha', 'logout',
+  'cadastro_criado', 'cadastro_aprovado', 'cadastro_recusado',
+  'caso_aberto', 'caso_criado', 'caso_editado', 'caso_excluido',
+  'ia_consulta', 'documento_baixado',
+])
+// Lista branca do detalhe: chave fora daqui não entra, e valor de
+// enumeração (motivo/origem/tema/status/acao/tipo_documento) só aceita
+// palavra curta sem espaço — texto livre, caso e resposta da IA não têm
+// como entrar. cadastro_email é o e-mail da profissional alvo da
+// decisão do master (nunca de paciente).
+function detalheLimpoAuditoria(p) {
+  const out = {}
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return out
+  for (const k of ['motivo', 'origem', 'tema', 'status', 'acao', 'tipo_documento']) {
+    const v = p[k]
+    if (typeof v === 'string' && /^[a-z0-9_.-]{1,60}$/i.test(v)) out[k] = v
+  }
+  if (typeof p.caso_id === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(p.caso_id)) out.caso_id = p.caso_id
+  if (typeof p.arquivo_id === 'string' && /^[A-Za-z0-9._-]{1,120}$/.test(p.arquivo_id)) out.arquivo_id = p.arquivo_id
+  if (typeof p.cadastro_email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(p.cadastro_email)) {
+    out.cadastro_email = p.cadastro_email.toLowerCase().slice(0, 254)
+  }
+  return out
+}
+function ipHashAuditoria(req) {
+  const bruto = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress || ''
+  if (!bruto) return null
+  // IP só transformado (hash), nunca o IP cru.
+  return crypto.createHash('sha256').update(`ginecoai-auditoria:${bruto}`).digest('hex')
+}
+function dispositivoAuditoria(req) {
+  const ua = String(req.headers['user-agent'] || '')
+  if (!ua) return null
+  const aparelho = /mobile|android|iphone|ipad/i.test(ua) ? 'celular' : 'computador'
+  const navegador = /edg\//i.test(ua) ? 'Edge' : /chrome|crios/i.test(ua) ? 'Chrome'
+    : /firefox|fxios/i.test(ua) ? 'Firefox' : /safari/i.test(ua) ? 'Safari' : 'outro'
+  return `${aparelho} · ${navegador}`
+}
+// Grava um evento. Falha aqui NUNCA quebra login, caso ou IA: qualquer
+// erro é engolido e o evento sai da memória para não ir parar no banco
+// numa gravação posterior como se tivesse dado certo.
+function registrarAuditoria(req, tipo, email, detalhe = {}, token = null) {
+  try {
+    if (!AUDITORIA_TIPOS.has(tipo)) return
+    if (!Array.isArray(db.eventos_auditoria)) db.eventos_auditoria = []
+    const emailLimpo = email ? String(email).toLowerCase().slice(0, 254) : null
+    if (tipo === 'login_falha') {
+      const umaHoraAtras = Date.now() - 60 * 60 * 1000
+      const recentes = db.eventos_auditoria.filter((e) => e && e.tipo === 'login_falha'
+        && e.email === emailLimpo && Date.parse(e.criado_em) > umaHoraAtras).length
+      if (recentes >= 60) return // teto contra enxurrada de falhas forjadas
+    }
+    const evento = {
+      id: crypto.randomUUID(),
+      criado_em: new Date().toISOString(),
+      email: emailLimpo,
+      papel: !emailLimpo ? 'anonimo' : ehAdmin(emailLimpo) ? 'master' : 'profissional',
+      tipo,
+      detalhe: detalheLimpoAuditoria(detalhe),
+      ip_hash: ipHashAuditoria(req),
+      dispositivo: dispositivoAuditoria(req),
+      // Sessão agrupada pelo hash do token, nunca o token em si.
+      sessao_id: token ? crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16) : null,
+    }
+    db.eventos_auditoria.push(evento)
+    try { saveDb(db) } catch { db.eventos_auditoria.pop() }
+  } catch { /* auditoria nunca derruba a operação de verdade */ }
+}
+function eventosAuditoriaValidos() {
+  if (!Array.isArray(db.eventos_auditoria)) return []
+  return db.eventos_auditoria.filter((e) => e && typeof e === 'object'
+    && typeof e.tipo === 'string' && e.criado_em && !Number.isNaN(Date.parse(e.criado_em)))
+}
+function inicioPeriodoAuditoria(dias) {
+  if (dias !== 1) return Date.now() - dias * 24 * 60 * 60 * 1000
+  // Hoje no fuso de Brasília (UTC-3, sem horário de verão desde 2019).
+  const partes = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(new Date())
+  const v = Object.fromEntries(partes.map((x) => [x.type, Number(x.value)]))
+  return Date.UTC(v.year, v.month - 1, v.day, 3, 0, 0)
+}
+// Resumo só do master. Cada bloco é isolado: bloco que falhar volta
+// vazio e o erro real aparece em "avisos" (só o master lê), sem zerar
+// o painel inteiro. Nenhum nome de paciente aparece aqui: caso é só
+// ID interno, e cadastro é o e-mail da profissional.
+function resumoAuditoria(diasPedidos) {
+  const dias = [1, 7, 30].includes(diasPedidos) ? diasPedidos : 1
+  const desdeMs = inicioPeriodoAuditoria(dias)
+  const todos = eventosAuditoriaValidos()
+  const periodo = todos.filter((e) => Date.parse(e.criado_em) >= desdeMs)
+  const recentes = (lista, limite) => [...lista]
+    .sort((a, b) => String(b.criado_em).localeCompare(String(a.criado_em))).slice(0, limite)
+  const avisos = []
+  const out = { dias, desde: new Date(desdeMs).toISOString() }
+  const bloco = (nome, fn, vazio) => {
+    try { out[nome] = fn() } catch (e) { out[nome] = vazio; avisos.push({ bloco: nome, erro: String(e.message || e) }) }
+  }
+  const contar = (tipo) => periodo.filter((e) => e.tipo === tipo).length
+  bloco('totais', () => ({
+    eventos: periodo.length,
+    logins: contar('login_sucesso'),
+    falhas: contar('login_falha'),
+    ativos: new Set(periodo.filter((e) => e.email && ['master', 'profissional'].includes(e.papel)).map((e) => e.email)).size,
+    cadastros: contar('cadastro_criado'),
+    aprovados: contar('cadastro_aprovado'),
+    recusados: contar('cadastro_recusado'),
+    casos_abertos: contar('caso_aberto'),
+    casos_criados: contar('caso_criado'),
+    casos_editados: contar('caso_editado'),
+    casos_excluidos: contar('caso_excluido'),
+    ia: contar('ia_consulta'),
+    documentos: contar('documento_baixado'),
+  }), {})
+  bloco('logins_recentes', () => recentes(periodo.filter((e) => e.tipo === 'login_sucesso'), 30)
+    .map((e) => ({ criado_em: e.criado_em, email: e.email, papel: e.papel, dispositivo: e.dispositivo || null })), [])
+  bloco('falhas_recentes', () => recentes(periodo.filter((e) => e.tipo === 'login_falha'), 30)
+    .map((e) => ({ criado_em: e.criado_em, email: e.email, motivo: e.detalhe?.motivo || null, dispositivo: e.dispositivo || null })), [])
+  bloco('falhas_por_email', () => {
+    const porEmail = new Map()
+    for (const e of periodo) {
+      if (e.tipo !== 'login_falha' || !e.email) continue
+      const atual = porEmail.get(e.email) || { email: e.email, falhas: 0, ultima: e.criado_em }
+      atual.falhas += 1
+      if (String(e.criado_em) > String(atual.ultima)) atual.ultima = e.criado_em
+      porEmail.set(e.email, atual)
+    }
+    // Ordena pelo objeto já agrupado, nunca tratando apelido de soma
+    // como coluna da consulta (lição do bug "erros" do APROVATEGO).
+    return [...porEmail.values()].sort((a, b) => b.falhas - a.falhas).slice(0, 10)
+  }, [])
+  bloco('mais_ativos', () => {
+    const porEmail = new Map()
+    for (const e of periodo) {
+      if (!e.email || !['master', 'profissional'].includes(e.papel)) continue
+      const atual = porEmail.get(e.email) || { email: e.email, papel: e.papel, eventos: 0, logins: 0, ia: 0, ultimo: e.criado_em }
+      atual.eventos += 1
+      if (e.tipo === 'login_sucesso') atual.logins += 1
+      if (e.tipo === 'ia_consulta') atual.ia += 1
+      if (String(e.criado_em) > String(atual.ultimo)) atual.ultimo = e.criado_em
+      porEmail.set(e.email, atual)
+    }
+    return [...porEmail.values()].sort((a, b) => b.eventos - a.eventos).slice(0, 15)
+  }, [])
+  bloco('casos_recentes', () => recentes(periodo.filter((e) => e.tipo.startsWith('caso_')), 30)
+    .map((e) => ({ criado_em: e.criado_em, tipo: e.tipo, email: e.email, caso_id: e.detalhe?.caso_id || null })), [])
+  bloco('ia_recentes', () => recentes(periodo.filter((e) => e.tipo === 'ia_consulta'), 30)
+    .map((e) => ({ criado_em: e.criado_em, email: e.email, tema: e.detalhe?.tema || null, origem: e.detalhe?.origem || null, status: e.detalhe?.status || null })), [])
+  bloco('documentos_recentes', () => recentes(periodo.filter((e) => e.tipo === 'documento_baixado'), 20)
+    .map((e) => ({ criado_em: e.criado_em, email: e.email, tipo_documento: e.detalhe?.tipo_documento || null, arquivo_id: e.detalhe?.arquivo_id || null })), [])
+  bloco('cadastros_recentes', () => recentes(periodo.filter((e) => e.tipo.startsWith('cadastro_')), 20)
+    .map((e) => ({ criado_em: e.criado_em, tipo: e.tipo, quem: e.email, cadastro: e.detalhe?.cadastro_email || e.email })), [])
+  bloco('nunca_entraram', () => {
+    const entraram = new Set(todos.filter((e) => e.tipo === 'login_sucesso' && e.email).map((e) => e.email))
+    return Object.entries(db.users)
+      .filter(([email]) => !ehAdmin(email) && statusUsuario(email) === 'aprovado' && !entraram.has(email))
+      .map(([email, u]) => ({ email, criado_em: u.created_date || null }))
+      .sort((a, b) => String(a.criado_em || '').localeCompare(String(b.criado_em || '')))
+      .slice(0, 50)
+  }, [])
+  bloco('por_tipo', () => {
+    const porTipo = new Map()
+    for (const e of periodo) porTipo.set(e.tipo, (porTipo.get(e.tipo) || 0) + 1)
+    return [...porTipo.entries()].map(([tipo, total]) => ({ tipo, total })).sort((a, b) => b.total - a.total)
+  }, [])
+  out.avisos = avisos
+  return out
+}
+
 function sortList(list, sort) {
   const arr = [...list]
   if (sort === '-created_date') arr.sort((a, b) => String(b.created_date).localeCompare(String(a.created_date)))
@@ -509,7 +698,12 @@ async function handleApi(req, res, url) {
       const email = String(body.email || '').trim().toLowerCase()
       const password = String(body.password || '')
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json(res, 400, { error: 'E-mail inválido' })
-      if (password.length < 6) return json(res, 400, { error: 'A senha precisa ter pelo menos 6 caracteres' })
+      if (password.length < 6) {
+        // Falha de login entra na auditoria só com e-mail e motivo,
+        // nunca com a senha tentada.
+        if (pathname === '/api/auth/login') registrarAuditoria(req, 'login_falha', email, { motivo: 'senha_curta' })
+        return json(res, 400, { error: 'A senha precisa ter pelo menos 6 caracteres' })
+      }
       if (pathname === '/api/auth/register') {
         if (db.users[email]) return json(res, 409, { error: 'Já existe uma conta com este e-mail. Entre com ela.' })
         const salt = crypto.randomBytes(16).toString('hex')
@@ -520,19 +714,30 @@ async function handleApi(req, res, url) {
         const status = ehAdmin(email) ? 'aprovado' : 'pendente'
         db.users[email] = { salt, hash: hashPassword(password, salt), created_date: new Date().toISOString(), status }
         saveDb(db)
+        registrarAuditoria(req, 'cadastro_criado', email, { status, origem: 'cadastro', cadastro_email: email })
         if (status === 'pendente') {
           return json(res, 201, { ok: true, email, pendente: true, mensagem: 'Cadastro recebido. Sua conta está aguardando a aprovação do administrador master. Você poderá entrar assim que ela for aprovada.' })
         }
       } else {
         const user = db.users[email]
-        if (!user || user.hash !== hashPassword(password, user.salt)) return json(res, 401, { error: 'E-mail ou senha inválidos' })
+        if (!user || user.hash !== hashPassword(password, user.salt)) {
+          registrarAuditoria(req, 'login_falha', email, { motivo: 'credencial_invalida' })
+          return json(res, 401, { error: 'E-mail ou senha inválidos' })
+        }
         const status = statusUsuario(email)
-        if (status === 'pendente') return json(res, 403, { error: 'Sua conta ainda está aguardando a aprovação do administrador master. Tente entrar de novo depois da aprovação.', pendente: true })
-        if (status !== 'aprovado') return json(res, 403, { error: 'Esta conta não foi aprovada pelo administrador master. Se isso foi um engano, fale com o administrador.' })
+        if (status === 'pendente') {
+          registrarAuditoria(req, 'login_falha', email, { motivo: 'conta_pendente' })
+          return json(res, 403, { error: 'Sua conta ainda está aguardando a aprovação do administrador master. Tente entrar de novo depois da aprovação.', pendente: true })
+        }
+        if (status !== 'aprovado') {
+          registrarAuditoria(req, 'login_falha', email, { motivo: 'conta_recusada' })
+          return json(res, 403, { error: 'Esta conta não foi aprovada pelo administrador master. Se isso foi um engano, fale com o administrador.' })
+        }
       }
       const token = crypto.randomBytes(32).toString('hex')
       db.tokens[token] = email
       saveDb(db)
+      registrarAuditoria(req, 'login_sucesso', email, { origem: pathname === '/api/auth/register' ? 'cadastro' : 'login' }, token)
       return json(res, 200, { token, email }, { 'set-cookie': cookieSessao(req, token) })
     }
     if (req.method === 'GET' && pathname === '/api/auth/me') {
@@ -542,6 +747,14 @@ async function handleApi(req, res, url) {
       // aqui: ninguém aprovado precisa sair e entrar de novo para abrir
       // imagem ou PDF de /uploads/.
       return json(res, 200, { email, full_name: email.split('@')[0], admin: ehAdmin(email), status: statusUsuario(email) }, { 'set-cookie': cookieSessao(req, tokenDoCabecalho(req)) })
+    }
+    // Auditoria e Uso: leitura só do master. Sem login 401, profissional
+    // comum 403, e nenhum bloco leva nome ou conteúdo de paciente.
+    if (req.method === 'GET' && pathname === '/api/admin/auditoria') {
+      const emailAuditoria = authEmail(req)
+      if (!emailAuditoria || !db.users[emailAuditoria]) return json(res, 401, { error: 'Entre com a conta do administrador master para ver a auditoria.' })
+      if (!ehAdmin(emailAuditoria)) return json(res, 403, { error: 'Só o administrador master pode ver a auditoria.' })
+      return json(res, 200, resumoAuditoria(Number(url.searchParams.get('dias') || 1)))
     }
     // Aprovação de cadastros: só o administrador master lista, aprova
     // ou recusa. A lista nunca leva senha, hash ou token.
@@ -568,13 +781,17 @@ async function handleApi(req, res, url) {
           }
         }
         saveDb(db)
+        registrarAuditoria(req, novoStatus === 'aprovado' ? 'cadastro_aprovado' : 'cadastro_recusado',
+          emailAdmin, { cadastro_email: alvo, status: novoStatus, origem: 'painel_master' }, tokenDoCabecalho(req))
         return json(res, 200, { ok: true, email: alvo, status: novoStatus })
       }
       return json(res, 405, { error: 'Método não permitido' })
     }
     if (req.method === 'POST' && pathname === '/api/auth/logout') {
       const h = req.headers.authorization || ''
+      const emailSaindo = authEmail(req)
       if (h.startsWith('Bearer ')) { delete db.tokens[h.slice(7)]; saveDb(db) }
+      if (emailSaindo) registrarAuditoria(req, 'logout', emailSaindo, {}, tokenDoCabecalho(req))
       return json(res, 200, { ok: true }, { 'set-cookie': cookieSessao(req, '') })
     }
     if (req.method === 'POST' && pathname === '/api/auth/reset-request') {
@@ -602,7 +819,10 @@ async function handleApi(req, res, url) {
       }
       if (req.method === 'GET' && id && !isFavorito) {
         const item = db.cases.find((c) => c.id === id && c.created_by === email)
-        return item ? json(res, 200, item) : json(res, 404, { error: 'Caso não encontrado' })
+        if (!item) return json(res, 404, { error: 'Caso não encontrado' })
+        // Caso aberto: só quem abriu e o ID interno, nunca o conteúdo.
+        registrarAuditoria(req, 'caso_aberto', email, { caso_id: item.id }, tokenDoCabecalho(req))
+        return json(res, 200, item)
       }
       if (req.method === 'POST' && id === 'analisar') {
         const body = await readBody(req)
@@ -611,11 +831,17 @@ async function handleApi(req, res, url) {
         if (caso.trim().length < 20) return json(res, 400, { error: 'Descreva o caso com mais detalhes (pelo menos 20 caracteres), sem nome, CPF ou endereço.' })
         if (!inScope(caso)) return json(res, 400, { error: 'Esta ferramenta é só para ginecologia, obstetrícia e saúde da mulher.' })
         const cached = findCachedCase(caso, examesTexto, email)
-        if (cached) return json(res, 200, { ...cached, cache: true })
+        if (cached) {
+          registrarAuditoria(req, 'ia_consulta', email,
+            { tema: 'analise_caso', origem: 'caso', status: 'cache', caso_id: cached.id }, tokenDoCabecalho(req))
+          return json(res, 200, { ...cached, cache: true })
+        }
         if (!GEMINI_KEY) return json(res, 503, { error: 'IA não configurada. Configure GEMINI_API_KEY nas variáveis da Railway para analisar casos — sem chave, nenhuma análise é inventada.', ia_configurada: false })
         let raw
         try { raw = await callGemini(buildCasePrompt(caso, examesTexto), true, false) }
         catch (e) {
+          registrarAuditoria(req, 'ia_consulta', email,
+            { tema: 'analise_caso', origem: 'caso', status: 'falha' }, tokenDoCabecalho(req))
           const msg = String(e.message || '')
           if (/quota exceeded|exceeded your current quota/i.test(msg)) return json(res, 502, { error: 'Cota gratuita do Gemini esgotada para o modelo em uso. Tente de novo mais tarde; nenhum caso foi salvo como analisado.' })
           return json(res, 502, { error: `Falha na IA: ${msg}` })
@@ -626,6 +852,9 @@ async function handleApi(req, res, url) {
         const item = { id: crypto.randomUUID(), created_date: now, updated_date: now, created_by: email, caso, examesTexto, analise, favorito: false, cache: false, modelo: GEMINI_EFFECTIVE_MODEL }
         db.cases.unshift(item)
         saveDb(db)
+        registrarAuditoria(req, 'caso_criado', email, { caso_id: item.id }, tokenDoCabecalho(req))
+        registrarAuditoria(req, 'ia_consulta', email,
+          { tema: 'analise_caso', origem: 'caso', status: 'ok', caso_id: item.id }, tokenDoCabecalho(req))
         return json(res, 201, item)
       }
       if (req.method === 'POST' && id && isFavorito) {
@@ -634,6 +863,8 @@ async function handleApi(req, res, url) {
         item.favorito = !item.favorito
         item.updated_date = new Date().toISOString()
         saveDb(db)
+        registrarAuditoria(req, 'caso_editado', email,
+          { caso_id: item.id, acao: item.favorito ? 'favoritar' : 'desfavoritar' }, tokenDoCabecalho(req))
         return json(res, 200, item)
       }
       if (req.method === 'DELETE' && id && !isFavorito) {
@@ -641,6 +872,7 @@ async function handleApi(req, res, url) {
         db.cases = db.cases.filter((c) => !(c.id === id && c.created_by === email))
         if (db.cases.length === before) return json(res, 404, { error: 'Caso não encontrado' })
         saveDb(db)
+        registrarAuditoria(req, 'caso_excluido', email, { caso_id: id }, tokenDoCabecalho(req))
         return json(res, 200, { ok: true })
       }
       return json(res, 405, { error: 'Método não permitido' })
@@ -715,7 +947,8 @@ async function handleApi(req, res, url) {
     // IA: a trava vem antes de ler o corpo e de qualquer chamada ao
     // Gemini, para visitante e pendente não gastarem cota nenhuma.
     if (req.method === 'POST' && pathname === '/api/ai/invoke') {
-      if (!exigirAprovado(req, res)) return
+      const emailIa = exigirAprovado(req, res)
+      if (!emailIa) return
       const body = await readBody(req)
       const prompt = String(body.prompt || '')
       if (!prompt) return json(res, 400, { error: 'Prompt vazio' })
@@ -724,12 +957,21 @@ async function handleApi(req, res, url) {
         // Cache no servidor antes de qualquer chamada: pergunta já
         // respondida volta do histórico, sem gastar cota do Gemini.
         // Só para busca em texto; schema JSON (protocolo) não usa cache.
+        // Tema genérico pela classificação que o sistema já tem (schema
+        // de protocolo, busca com web ou texto geral). Nunca o prompt,
+        // nunca a resposta.
+        const temaIa = body.response_json_schema ? 'protocolo_estruturado'
+          : body.add_context_from_internet ? 'busca_com_web' : 'texto_geral'
         if (!body.response_json_schema) {
           const cached = findCachedAiResult(prompt)
-          if (cached) return json(res, 200, { result: cached.result, ia_configurada: true, provedor: 'gemini', modelo: GEMINI_EFFECTIVE_MODEL, cache: true })
+          if (cached) {
+            registrarAuditoria(req, 'ia_consulta', emailIa, { tema: temaIa, origem: 'invoke', status: 'cache' }, tokenDoCabecalho(req))
+            return json(res, 200, { result: cached.result, ia_configurada: true, provedor: 'gemini', modelo: GEMINI_EFFECTIVE_MODEL, cache: true })
+          }
         }
         try { result = await callGemini(prompt, body.response_json_schema || null, Boolean(body.add_context_from_internet)) }
         catch (e) {
+          registrarAuditoria(req, 'ia_consulta', emailIa, { tema: temaIa, origem: 'invoke', status: 'falha' }, tokenDoCabecalho(req))
           // Cota do Google em linguagem clara: antes, o texto cru em
           // inglês do Google ia parar na tela e parecia erro genérico.
           // Sem o "20/dia" fixo: com o Lite em primeiro, a cota é outra.
@@ -743,20 +985,27 @@ async function handleApi(req, res, url) {
       } else {
         result = fallbackAi(prompt, body.response_json_schema || null)
       }
+      registrarAuditoria(req, 'ia_consulta', emailIa,
+        { tema: body.response_json_schema ? 'protocolo_estruturado' : body.add_context_from_internet ? 'busca_com_web' : 'texto_geral',
+          origem: 'invoke', status: GEMINI_KEY ? 'ok' : 'sem_chave' }, tokenDoCabecalho(req))
       return json(res, 200, { result, ia_configurada: Boolean(GEMINI_KEY), provedor: GEMINI_KEY ? 'gemini' : 'nenhum', modelo: GEMINI_EFFECTIVE_MODEL, modelo_configurado: GEMINI_MODEL })
     }
     if (req.method === 'POST' && pathname === '/api/ai/image') {
-      if (!exigirAprovado(req, res)) return
+      const emailImagem = exigirAprovado(req, res)
+      if (!emailImagem) return
       const body = await readBody(req)
       if (GEMINI_KEY) {
         try {
           const url = await generateGeminiImage(body.prompt)
+          registrarAuditoria(req, 'ia_consulta', emailImagem, { tema: 'imagem', origem: 'imagem', status: 'ok' }, tokenDoCabecalho(req))
           return json(res, 200, { url })
         } catch (e) {
           console.error('Falha ao gerar imagem com Gemini, usando imagem genérica:', e.message)
+          registrarAuditoria(req, 'ia_consulta', emailImagem, { tema: 'imagem', origem: 'imagem', status: 'falha' }, tokenDoCabecalho(req))
           return json(res, 200, { url: '/api/placeholder.svg' })
         }
       }
+      registrarAuditoria(req, 'ia_consulta', emailImagem, { tema: 'imagem', origem: 'imagem', status: 'sem_chave' }, tokenDoCabecalho(req))
       return json(res, 200, { url: '/api/placeholder.svg' })
     }
     if (req.method === 'POST' && pathname === '/api/upload') {
@@ -819,6 +1068,12 @@ const server = http.createServer(async (req, res) => {
     const name = path.basename(decodeURIComponent(url.pathname))
     const filePath = path.join(UPLOAD_DIR, name)
     if (!fs.existsSync(filePath)) { res.writeHead(404); res.end('Não encontrado'); return }
+    // Documento baixado: só PDF (imagem de tela não vira evento), só o
+    // tipo e o nome interno do arquivo, nunca conteúdo.
+    if (path.extname(name).toLowerCase() === '.pdf') {
+      registrarAuditoria(req, 'documento_baixado', emailArquivo,
+        { tipo_documento: 'pdf', arquivo_id: name }, tokenDoCabecalho(req))
+    }
     const ext = path.extname(filePath).toLowerCase()
     res.writeHead(200, { 'content-type': TYPES[ext] || 'application/octet-stream' })
     fs.createReadStream(filePath).pipe(res)
